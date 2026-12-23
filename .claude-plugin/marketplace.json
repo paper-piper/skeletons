@@ -1,0 +1,13 @@
+{
+  "name": "skeletons",
+  "description": "Find the secrets and personal data you left in your own GitHub repos, then fix them.",
+  "owner": { "name": "paper-piper", "url": "https://github.com/paper-piper" },
+  "plugins": [
+    {
+      "name": "skeletons",
+      "description": "Find the secrets and personal data you left in your own GitHub repos, then fix them.",
+      "source": "./",
+      "category": "security"
+    }
+  ]
+}

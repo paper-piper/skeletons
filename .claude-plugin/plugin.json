@@ -1,0 +1,10 @@
+{
+  "name": "skeletons",
+  "version": "1.0.0",
+  "description": "Find the secrets and personal data you left in your own GitHub repos, then fix them.",
+  "author": { "name": "paper-piper", "url": "https://github.com/paper-piper" },
+  "homepage": "https://github.com/paper-piper/skeletons",
+  "repository": "https://github.com/paper-piper/skeletons",
+  "license": "MIT",
+  "keywords": ["security", "secrets", "github", "privacy"]
+}
