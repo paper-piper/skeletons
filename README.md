@@ -4,7 +4,7 @@
 
 You committed a key, noticed, and deleted it. It's still in your git history, and anyone can read it.
 
-Skeletons is a Claude skill that searches every public repo you own, including every old commit, for secrets and personal data you left behind. Then it helps you fix them in the right order.
+Skeletons is a Claude skill that searches every public repo you own, including every old commit and pull request, for secrets and personal data you left behind. Then it helps you fix them in the right order.
 
 <img src="assets/demo.gif" alt="A skeleton falls out of a closet holding a leaked key, then the scan lists what it found" width="270">
 
@@ -72,6 +72,8 @@ Add `--json` for machine-readable output.
 ## Limits
 
 It matches patterns, so it can miss things. An A means nothing matched, not that nothing leaked. For checks on every push, also turn on [GitHub push protection](https://docs.github.com/en/code-security/secret-scanning/introduction/about-push-protection), or run [gitleaks](https://github.com/gitleaks/gitleaks) or [TruffleHog](https://github.com/trufflesecurity/trufflehog) in CI.
+
+`--path` sees only the commits in that clone, and a normal clone leaves out pull requests. Scan the repo by name to include them.
 
 If it found something you'd forgotten about, a star helps the next person find it.
 
