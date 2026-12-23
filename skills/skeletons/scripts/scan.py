@@ -126,42 +126,63 @@ def find_secrets(line):
             yield name, severity, value
 
 
+def git_lines(cmds):
+    """The output of several git commands, one after the other, as a single stream of lines."""
+    for cmd in cmds:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        yield from proc.stdout
+        proc.stdout.close()
+        if proc.wait():
+            raise RuntimeError("git could not read the history")
+
+
 def scan_repo(name, git_dir, history=True):
-    git = ["git", "-c", "core.quotepath=off", "--git-dir", git_dir]
+    # An old filter-repo run can leave refs/replace/*, which would show the cleaned commits in place of the leaked ones.
+    git = ["git", "--no-replace-objects", "-c", "core.quotepath=off", "--git-dir", git_dir]
     if run(git + ["rev-parse", "--verify", "HEAD"]).returncode:
         return {"repo": name, "findings": [], "review_files": [], "empty": True}
 
     secrets = {}  # (rule, value) -> details; the value never leaves this function
     people, emails, files_seen = {}, set(), {}
-    cmd = git + ["log", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-                 "--format=%x01%h%x02%as%x02%ae"]
+    # --cc adds what a merge commit changed by itself, like a key pasted in while resolving a conflict.
+    cmd = git + ["log", "-p", "--cc", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                 "--format=%x01%h%x02%as%x02%ae%x02%S"]
     # Without history, diff the current tree against nothing.
     if history:
-        cmd += ["--all"]
+        # Commits that only a pull request still has go first, so that a commit on a branch wins as first_commit.
+        cmds = [cmd + ["--glob=refs/pull/*", "--not", "--exclude=refs/pull/*", "--all"],
+                cmd + ["--exclude=refs/pull/*", "--all"]]
     else:
         empty = run(git + ["hash-object", "-t", "tree", "/dev/null"]).stdout.decode().strip()
-        cmd = git + ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", empty, "HEAD"]
+        cmds = [git + ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", empty, "HEAD"]]
 
-    commit, date, path, skip, in_hunk = "HEAD", "", "", False, False
+    commit, date, path, skip, in_hunk, added = "HEAD", "", "", False, False, b"+"
     pending_key = 0  # lines left to find real key material after a private key header
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    for raw in proc.stdout:
+    pull_requests = {}  # commit -> pull request number, for commits that no branch or tag has
+    for raw in git_lines(cmds):
         if raw[:1] == b"\x01":
-            commit, date, email = raw[1:].decode(errors="replace").rstrip("\n").split("\x02")
+            commit, date, email, ref = raw[1:].decode(errors="replace").rstrip("\n").split("\x02")
             in_hunk = False
+            pull = re.match(r"refs/pull/(\d+)/", ref)
+            if pull:
+                pull_requests[commit] = int(pull.group(1))
             if email and "noreply" not in email and "@" in email:
                 emails.add(email.lower())
-        elif raw.startswith(b"diff --git "):
+        elif raw.startswith((b"diff --git ", b"diff --cc ")):
             in_hunk, pending_key = False, 0
-            path = raw.decode(errors="replace").rstrip("\n").split(" b/", 1)[-1]
+            header = raw.decode(errors="replace").rstrip("\n")
+            # A merge names the file once, without the a/ and b/ prefixes.
+            path = header[10:] if header.startswith("diff --cc ") else header.split(" b/", 1)[-1]
             skip = bool(SKIP_PATH.search(path))
         elif raw.startswith(b"@@"):
             in_hunk = True
+            # A merge has one +/- column per parent, and a line is new only if all of them are a +.
+            added = b"+" * (len(raw) - len(raw.lstrip(b"@")) - 1)
         elif not in_hunk:
             if raw.startswith(b"new file mode") and not skip:
                 files_seen[path] = (commit, date)  # newest first, so this ends on the oldest
-        elif raw[:1] == b"+" and not skip:
-            line = raw[1:MAX_LINE].decode(errors="replace")
+        elif raw.startswith(added) and not skip:
+            line = raw[len(added):MAX_LINE].decode(errors="replace")
             found = list(find_secrets(line))
             if any(rule == "Private key" for rule, _, _ in found):
                 pending_key = 4
@@ -170,27 +191,32 @@ def scan_repo(name, git_dir, history=True):
             # Docs often show the header with "..." under it, so wait for the key itself.
             found = [f for f in found if f[0] != "Private key"]
             if has_body:
-                found.append(("Private key", CRITICAL, ""))
+                found.append(("Private key", CRITICAL, has_body.group()))
             for rule, severity, value in found:
                 # The header of every private key is identical, so tell keys apart by path.
                 key = (rule, path if rule == "Private key" else value)
-                hit = secrets.setdefault(key, {"severity": severity, "paths": set()})
+                hit = secrets.setdefault(key, {"severity": severity, "paths": set(), "values": set()})
                 hit["paths"].add(path)
+                hit["values"].add(value)
                 hit["commit"], hit["date"] = commit, date
             if DATA_FILE.search(path) and not NOT_DATA.search(path):
-                p = people.setdefault(path, {"emails": set(), "phones": set(), "keys": 0})
-                p["emails"].update(EMAIL.findall(line))
-                p["phones"].update(PHONE.findall(line))
-                p["keys"] += len(PERSON_KEY.findall(line))
-    proc.stdout.close()
-    if proc.wait():
-        raise RuntimeError("git could not read the history")
+                p = people.setdefault(path, {"emails": {}, "phones": {}, "fields": {}, "keys": 0})
+                fields = PERSON_KEY.findall(line)
+                p["keys"] += len(fields)
+                for kind, texts in ("emails", EMAIL.findall(line)), ("phones", PHONE.findall(line)), ("fields", fields):
+                    p[kind].update(dict.fromkeys(texts, (commit, date)))
+
+    def still_has(path, texts, *patterns):
+        """Whether the latest version of a file has any of these texts, which the patterns found in its history."""
+        lines = run(git + ["cat-file", "blob", "HEAD:" + path]).stdout.splitlines()
+        return any(text in texts for raw in lines for rx in patterns
+                   for text in rx.findall(raw[:MAX_LINE].decode(errors="replace")))
 
     now = set(run(git + ["ls-tree", "-r", "--name-only", "HEAD"]).stdout.decode(errors="replace").splitlines())
     findings = []
     for (rule, value), hit in secrets.items():
         if rule == "Private key":
-            live = value in now
+            live = still_has(value, hit["values"], KEY_BODY)
         else:
             # The pattern goes through stdin so the secret never shows up in a process list.
             live = run(git + ["grep", "-q", "-F", "-f", "-", "HEAD"], input=value.encode()).returncode == 0
@@ -207,15 +233,23 @@ def scan_repo(name, git_dir, history=True):
                 break
     for path, p in people.items():
         counts = {"emails": len(p["emails"]), "phone numbers": len(p["phones"]), "personal fields": p["keys"]}
-        if counts["emails"] >= 5 or counts["phone numbers"] >= 5 or p["keys"] >= 5:
-            c, d = files_seen.get(path, ("", ""))
+        proof = {}  # the data that makes this a finding -> the oldest commit that has it
+        for kind, n in zip(("emails", "phones", "fields"), counts.values()):
+            if n >= 5:
+                proof.update(p[kind])
+        if proof:
+            c, d = min(proof.values(), key=lambda v: (v[0] in pull_requests, v[1]))
             findings.append({
                 "type": "Personal data", "severity": HIGH, "paths": [path], "first_commit": c, "first_date": d,
-                "preview": ", ".join("%d %s" % (n, k) for k, n in counts.items() if n), "still_in_latest": path in now})
+                "preview": ", ".join("%d %s" % (n, k) for k, n in counts.items() if n),
+                "still_in_latest": still_has(path, proof, EMAIL, PHONE, PERSON_KEY)})
     if emails:
         findings.append({
             "type": "Email in commits", "severity": LOW, "paths": [], "first_commit": "", "first_date": "",
             "preview": ", ".join(mask_email(e) for e in sorted(emails)[:5]), "still_in_latest": True})
+    for f in findings:
+        # Set only when nothing but a pull request still has it.
+        f["pull_request"] = None if f["still_in_latest"] else pull_requests.get(f["first_commit"])
 
     findings.sort(key=lambda f: (ORDER.index(f["severity"]), not f["still_in_latest"], f["type"], f["paths"]))
     flagged = {p for f in findings for p in f["paths"]}
@@ -256,7 +290,9 @@ def report(result):
         print(color(r["repo"], "1"))
         for f in serious:
             where = f["paths"][0] if f["paths"] else ""
-            state = "in the latest version" if f["still_in_latest"] else "deleted, but still in history"
+            state = ("in the latest version" if f["still_in_latest"] else
+                     "only in pull request #%d" % f["pull_request"] if f["pull_request"] else
+                     "deleted, but still in history")
             print("  %s %s  %s" % (color("%-8s" % f["severity"], PAINT[f["severity"]]), f["type"], f["preview"]))
             print("           %s  (%s%s)" % (where, "since %s, " % f["first_date"] if f["first_date"] else "", state))
         print()
@@ -314,16 +350,24 @@ def main():
             full = "%s/%s" % (me, r["name"])
             if r["diskUsage"] > a.max_mb * 1024:
                 return None, {"repo": full, "reason": "%d MB, over the --max-mb limit" % (r["diskUsage"] // 1024)}
-            target = os.path.join(tmp, r["name"] + ".git")
+            work = os.path.join(tmp, r["name"])
+            target, missed = os.path.join(work, "mirror.git"), None
+            clone = ["gh", "repo", "clone", full]
             try:
-                p = run(["gh", "repo", "clone", full, target, "--", "--bare", "--quiet"])
-                if p.returncode:
-                    return None, {"repo": full, "reason": "could not clone"}
-                return dict(scan_repo(full, target, not a.no_history), visibility=r["visibility"]), None
+                # A mirror includes refs/pull/*, where the commits of squashed and closed pull requests stay public.
+                if a.no_history or run(clone + [target, "--", "--mirror", "--quiet"]).returncode:
+                    # A mirror can be far bigger than a plain clone and fail where that works, so still check the branches.
+                    target = os.path.join(work, "bare.git")  # the failed clone may have left files behind
+                    if run(clone + [target, "--", "--bare", "--quiet"]).returncode:
+                        return None, {"repo": full, "reason": "could not clone"}
+                    if not a.no_history:
+                        missed = {"repo": full, "reason": "could not download the pull requests, "
+                                                          "so only branches and tags were checked"}
+                return dict(scan_repo(full, target, not a.no_history), visibility=r["visibility"]), missed
             except Exception as e:
                 return None, {"repo": full, "reason": "scan failed (%s)" % type(e).__name__}
             finally:
-                shutil.rmtree(target, ignore_errors=True)
+                shutil.rmtree(work, ignore_errors=True)
                 print("  checked " + full, file=sys.stderr)
 
         try:
