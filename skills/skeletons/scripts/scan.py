@@ -73,6 +73,17 @@ def run(cmd, **kw):
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
 
 
+def remove(folder):
+    """Delete a clone. Git makes its data files read-only, and Windows refuses to delete those."""
+    def make_writable_and_retry(delete, path, _):
+        try:
+            os.chmod(path, 0o600)
+            delete(path)
+        except Exception:
+            pass  # a file that can't be deleted must not stop the scan
+    shutil.rmtree(folder, onerror=make_writable_and_retry)
+
+
 def die(message):
     sys.exit("skeletons: " + message)
 
@@ -367,7 +378,7 @@ def main():
             except Exception as e:
                 return None, {"repo": full, "reason": "scan failed (%s)" % type(e).__name__}
             finally:
-                shutil.rmtree(work, ignore_errors=True)
+                remove(work)
                 print("  checked " + full, file=sys.stderr)
 
         try:
@@ -378,7 +389,7 @@ def main():
                     if bad:
                         skipped.append(bad)
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            remove(tmp)
 
     counts = {s: sum(1 for r in done for f in r["findings"] if f["severity"] == s) for s in ORDER}
     done.sort(key=lambda r: [-sum(f["severity"] == s for f in r["findings"]) for s in ORDER])

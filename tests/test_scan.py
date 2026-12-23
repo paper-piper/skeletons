@@ -165,6 +165,11 @@ class EveryCommit(unittest.TestCase):
         self.assertEqual([f["paths"] for f in result["repos"][0]["findings"]], [["pay.js"]])
         self.assertIn("could not download the pull requests", result["skipped"][0]["reason"])
 
+    def test_clones_are_deleted_afterwards(self):
+        for self.mirror_fails in False, True:
+            self.scan()
+            self.assertEqual(os.listdir(self.tmp), ["repo"])
+
 
 if __name__ == "__main__":
     unittest.main()
